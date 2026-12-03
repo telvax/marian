@@ -1,0 +1,236 @@
+# Translation with a MarianMT model exported to ONNX by Optimum (`optimum-cli export onnx --task
+# text2text-generation-with-past`): the encoder once, then the decoder with its key-value cache, and the beam search of
+# transformers' `generate` with the values of the model's generation_config.json. The steps that are heavy (the model,
+# the best tokens over a vocabulary of 60,000, the reordering of the cache) run natively in std.onnx.
+from std.onnx import OnnxModel, OnnxValue
+from std.tokenize import Tokenizer
+
+# generation_config.json; a value the file leaves out takes the default of transformers.
+type GenerationConfig:
+    num_beams: Int?
+    max_length: Int?
+    decoder_start_token_id: Int?
+    eos_token_id: Int?
+    pad_token_id: Int?
+    bad_words_ids: List[List[Int]]?
+    length_penalty: Float?
+
+type Translator:
+    encoder: OnnxModel
+    first_step: OnnxModel
+    next_step: OnnxModel
+    source: Tokenizer
+    target: Tokenizer
+    beams: Int
+    max_length: Int
+    start: Int
+    eos: Int
+    banned: List[Int]
+    length_penalty: Float
+    layers: Int
+
+fn path(dir: Text, name: Text) -> Text:
+    std.path.join(dir, name)
+
+# The model in `dir`: encoder_model.onnx, decoder_model.onnx, decoder_with_past_model.onnx, source.spm, target.spm,
+# vocab.json and generation_config.json, as Optimum writes them.
+fn load(dir: Text) -> Result[Translator, Text]:
+    let g: Result[GenerationConfig, Text] = std.json.parse(std.fs.read(path(dir, "generation_config.json"))?)
+    let config = g?
+    let next_step = std.onnx.load(path(dir, "decoder_with_past_model.onnx"))?
+    # The layers: the cache has a key and a value of the decoder and of the encoder for each.
+    var layers = 0
+    for (name, _, _) in next_step.inputs():
+        if name.starts_with("past_key_values.") and name.ends_with(".decoder.key"):
+            layers = layers + 1
+    var banned: List[Int] = []
+    for words in config.bad_words_ids.unwrap_or([]):
+        if words.len() == 1:
+            banned.push(words.get(0).unwrap())
+    Ok(Translator(
+        encoder: std.onnx.load(path(dir, "encoder_model.onnx"))?,
+        first_step: std.onnx.load(path(dir, "decoder_model.onnx"))?,
+        next_step: next_step,
+        source: std.tokenize.sentencepiece(path(dir, "source.spm"), path(dir, "vocab.json"))?,
+        target: std.tokenize.sentencepiece(path(dir, "target.spm"), path(dir, "vocab.json"))?,
+        beams: config.num_beams.unwrap_or(1),
+        max_length: config.max_length.unwrap_or(512),
+        start: config.decoder_start_token_id.unwrap_or(config.pad_token_id.unwrap_or(0)),
+        eos: config.eos_token_id.unwrap_or(0),
+        banned: banned,
+        length_penalty: config.length_penalty.unwrap_or(1.0),
+        layers: layers,
+    ))
+
+fn repeat(x: Int, n: Int) -> List[Int]:
+    var out: List[Int] = []
+    for i in range(n):
+        out.push(x)
+    out
+
+fn get(outputs: Map[Text, OnnxValue], name: Text) -> Result[OnnxValue, Text]:
+    match outputs.get(name):
+        case Some(v):
+            Ok(v)
+        case None:
+            Err(f"the model gave no output `{name}`")
+
+# The `n` candidates with the highest scores, highest first; a tie goes to the lower beam, then the lower token, as the
+# top-k over beams * vocabulary of transformers orders them.
+fn best_first(cands: List[(Float, Int, Int)], n: Int) -> List[(Float, Int, Int)]:
+    var left = cands
+    var out: List[(Float, Int, Int)] = []
+    while std.math.to_int(out.len()) < n and not left.is_empty():
+        var best = 0
+        var i = 0
+        for (score, beam, tok) in left:
+            let (bs, bb, bt) = left.get(best).unwrap()
+            if score > bs or (score == bs and (beam < bb or (beam == bb and tok < bt))):
+                best = i
+            i = i + 1
+        out.push(left.get(best).unwrap())
+        var rest: List[(Float, Int, Int)] = []
+        var j = 0
+        for c in left:
+            if j != best:
+                rest.push(c)
+            j = j + 1
+        left = rest
+    out
+
+# A finished translation: its score (the sum of the log-probabilities over the length) and its tokens.
+type Hypothesis:
+    score: Float
+    tokens: List[Int]
+
+# Keeps the `n` best, as transformers' BeamHypotheses.
+fn keep(finished: List[Hypothesis], h: Hypothesis, n: Int) -> List[Hypothesis]:
+    var all = finished
+    all.push(h)
+    if all.len() <= n:
+        return all
+    var worst = 0
+    var i = 0
+    for x in all:
+        if x.score < all.get(worst).unwrap().score:
+            worst = i
+        i = i + 1
+    var out: List[Hypothesis] = []
+    var j = 0
+    for x in all:
+        if j != worst:
+            out.push(x)
+        j = j + 1
+    out
+
+fn worst_of(finished: List[Hypothesis]) -> Float:
+    var w = 1.0e300
+    for h in finished:
+        w = std.math.min(w, h.score)
+    w
+
+# The translation of `text` (cut at the model's maximum length, as the Python app does).
+fn translate(t: Translator, text: Text) -> Result[Text, Text]:
+    let enc = t.source.encode(text)?
+    var ids = enc.ids()
+    if std.math.to_int(ids.len()) > t.max_length:
+        ids = ids.take(t.max_length - 1)
+        ids.push(t.eos)
+    let n = std.math.to_int(ids.len())
+    let b = t.beams
+    let inputs: Map[Text, OnnxValue] = std.map.new()
+    inputs.insert("input_ids", std.onnx.ints(ids, [1, n]))
+    inputs.insert("attention_mask", std.onnx.ints(repeat(1, n), [1, n]))
+    let hidden = get(t.encoder.run(inputs)?, "last_hidden_state")?.take_rows(repeat(0, b))
+    let mask = std.onnx.ints(repeat(1, n * b), [b, n])
+    # The beams: their tokens (from the start token) and scores; only the first is alive at the start.
+    var beams: List[List[Int]] = []
+    var scores: List[Float] = []
+    for i in range(b):
+        beams.push([t.start])
+        scores.push(0.0 if i == 0 else -1.0e9)
+    var finished: List[Hypothesis] = []
+    let cache: Map[Text, OnnxValue] = std.map.new()
+    var done = False
+    var step = 0
+    while not done and step < t.max_length - 1:
+        let feed: Map[Text, OnnxValue] = std.map.new()
+        feed.insert("encoder_attention_mask", mask)
+        feed.insert("input_ids", std.onnx.ints(beams |> std.iter.map(x => x.get(std.math.to_int(x.len()) - 1).unwrap()), [b, 1]))
+        var out: Map[Text, OnnxValue] = std.map.new()
+        if step == 0:
+            feed.insert("encoder_hidden_states", hidden)
+            out = t.first_step.run(feed)?
+        else:
+            for k, v in cache.entries():
+                feed.insert(k, v)
+            out = t.next_step.run(feed)?
+        # The best 2 * beams tokens of each beam, as log-probabilities, then the best 2 * beams over all beams.
+        let wanted = 2 * b + std.math.to_int(t.banned.len()) + 1
+        let rows = get(out, "logits")?.top_k(wanted, "log_softmax")
+        var cands: List[(Float, Int, Int)] = []
+        var r = 0
+        for row in rows:
+            for (tok, lp) in row:
+                if not t.banned.contains(tok):
+                    cands.push((scores.get(r).unwrap() + lp, r, tok))
+            r = r + 1
+        cands = best_first(cands, 2 * b)
+        # Forced end at the maximum length.
+        let last = step == t.max_length - 2
+        var next_beams: List[List[Int]] = []
+        var next_scores: List[Float] = []
+        var origin: List[Int] = []
+        var rank = 0
+        for (score, beam, tok) in cands:
+            if std.math.to_int(next_beams.len()) == b:
+                break
+            if tok == t.eos or last:
+                if rank < b:
+                    let tokens = beams.get(beam).unwrap()
+                    let length = std.math.pow(std.math.to_float(tokens.len()), t.length_penalty)
+                    if std.math.to_int(finished.len()) < b or score / length > worst_of(finished):
+                        finished = keep(finished, Hypothesis(score: score / length, tokens: tokens), b)
+            else:
+                var tokens = beams.get(beam).unwrap() |> std.iter.map(x => x)
+                tokens.push(tok)
+                next_beams.push(tokens)
+                next_scores.push(score)
+                origin.push(beam)
+            rank = rank + 1
+        if next_beams.is_empty():
+            break
+        beams = next_beams
+        scores = next_scores
+        # Done when no running beam can beat the worst of `beams` finished ones (early_stopping=False).
+        if std.math.to_int(finished.len()) >= b:
+            var best = -1.0e300
+            for s in scores:
+                best = std.math.max(best, s)
+            let length = std.math.pow(std.math.to_float(beams.get(0).unwrap().len()), t.length_penalty)
+            done = worst_of(finished) >= best / length
+        # The cache of the next step: the decoder's grows with each step and follows the beams; the encoder's comes from
+        # the first step.
+        for i in range(t.layers):
+            for kind in ["key", "value"]:
+                cache.insert(f"past_key_values.{i}.decoder.{kind}", get(out, f"present.{i}.decoder.{kind}")?.take_rows(origin))
+                if step == 0:
+                    cache.insert(f"past_key_values.{i}.encoder.{kind}", get(out, f"present.{i}.encoder.{kind}")?)
+        step = step + 1
+    if not done:
+        var i = 0
+        for tokens in beams:
+            let length = std.math.pow(std.math.to_float(tokens.len()), t.length_penalty)
+            finished = keep(finished, Hypothesis(score: scores.get(i).unwrap() / length, tokens: tokens), b)
+            i = i + 1
+    var best = finished.get(0).unwrap()
+    for h in finished:
+        if h.score > best.score:
+            best = h
+    t.target.decode(best.tokens.skip(1), True)
+
+fn translate_batch(t: Translator, texts: List[Text]) -> Result[List[Text], Text]:
+    var out: List[Text] = []
+    for text in texts:
+        out.push(translate(t, text)?)
+    Ok(out)

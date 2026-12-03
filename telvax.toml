@@ -1,0 +1,7 @@
+[package]
+name = "marian"
+version = "0.1.0"
+edition = "2026"
+description = "Translation with MarianMT models (Helsinki-NLP opus-mt) exported to ONNX, on std.onnx: the beam search of transformers' generate"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.tvx"

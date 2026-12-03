@@ -1,0 +1,27 @@
+# The translations of the marian package against transformers' (tests/reference.py writes them): for each pair, how
+# many of its sentences are the same, and the ones that differ.
+#   telvax run tests/compare.tvx main <models dir> <transformers.txt>
+from translate import load, translate, Translator
+
+fn main(models: Text, reference: Text) -> Result[Text, Text]:
+    let loaded: Map[Text, Translator] = std.map.new()
+    let same: Map[Text, Int] = std.map.new()
+    let total: Map[Text, Int] = std.map.new()
+    var differ: List[Text] = []
+    for line in std.fs.read(reference)?.lines():
+        let parts = line.split("\t")
+        if parts.len() != 3:
+            continue
+        let (pair, source, expected) = (parts.get(0).unwrap(), parts.get(1).unwrap(), parts.get(2).unwrap())
+        if not loaded.contains_key(pair):
+            loaded.insert(pair, load(std.path.join(models, f"opus-mt-{pair}"))?)
+        let got = translate(loaded.get(pair).unwrap(), source)?
+        total.insert(pair, total.get(pair).unwrap_or(0) + 1)
+        if got == expected:
+            same.insert(pair, same.get(pair).unwrap_or(0) + 1)
+        else:
+            differ.push(f"{pair}: {source}\n  transformers: {expected}\n  marian:       {got}")
+    var out: List[Text] = []
+    for pair, n in total.entries():
+        out.push(f"{pair}: {same.get(pair).unwrap_or(0)}/{n} the same")
+    Ok(std.text.join(out, "\n") + "\n" + std.text.join(differ, "\n"))

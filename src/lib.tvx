@@ -1,0 +1,2 @@
+# The marian package: `marian.load(dir)` and `translator.translate(text)`.
+from translate import load, Translator
